@@ -125,20 +125,15 @@ confirm() {
     [[ $reply == [yY] || $reply == [yY][eE][sS] ]]
 }
 
-# Rejects what a preset must not contain: options enclave never reads from a
-# config file, flags only enclave config accepts, which --save validates with,
-# and the tool argument separator, which would turn every flag typed after the
-# preset into a tool argument.
+# Rejects what breaks a run: flags only enclave config accepts, which --save
+# validates with, and the tool argument separator, which would turn every flag
+# typed after the preset into a tool argument.
 check_flags() {
     local a
     for a in "$@"; do
         case ${a%%=*} in
             --) die "presets cannot contain --" ;;
             --view | --json) die "${a%%=*} is an enclave config flag, not a session flag" ;;
-            --rebuild | --no-rebuild | --force-base-image | --name | --build-uid | --build-gid | \
-                --runtime-uid-remap | --buildx-cache-* | --allow-root | --allow-sensitive-mounts | \
-                --add-sensitive-dir | --add-readonly-sensitive-dir)
-                die "${a%%=*} is CLI-only in enclave and not allowed in presets" ;;
         esac
     done
 }
