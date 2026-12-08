@@ -127,13 +127,17 @@ confirm() {
 
 # Rejects what breaks a run: flags only enclave config accepts, which --save
 # validates with, and the tool argument separator, which would turn every flag
-# typed after the preset into a tool argument.
+# typed after the preset into a tool argument. Also rejects --allow-root and
+# --allow-sensitive-mounts, which enclave keeps out of every config file.
+# --allow-sensitive-mounts lifts the protection of enclave's config root, which
+# holds the rules file and host commands.
 check_flags() {
     local a
     for a in "$@"; do
         case ${a%%=*} in
             --) die "presets cannot contain --" ;;
             --view | --json) die "${a%%=*} is an enclave config flag, not a session flag" ;;
+            --allow-root | --allow-sensitive-mounts) die "${a%%=*} is not allowed in presets" ;;
         esac
     done
 }
