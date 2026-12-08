@@ -64,9 +64,10 @@ precedence here, and asks to confirm. Without a terminal it fails instead of
 asking.
 
 Commands, `--` with tool arguments, `enclave config`'s own `--view` and
-`--json`, and enclave's
-[CLI-only options](https://github.com/eclipse-enclave/enclave/blob/main/docs/configuration.md#cli-only-options)
-such as `--allow-sensitive-mounts` or `--rebuild` are rejected.
+`--json`, `--allow-root`, and `--allow-sensitive-mounts` are rejected. Other
+[CLI-only options](https://github.com/eclipse-enclave/enclave/blob/main/docs/configuration.md#cli-only-options),
+such as `--add-sensitive-dir` or `--rebuild`, are allowed and apply on every
+run of the preset.
 
 Paths are saved as typed. A relative `--add-dir ../shared` resolves where the
 preset runs, so a repository rule mounts the `shared` next to each worktree.
@@ -159,9 +160,10 @@ lets `--use review` fall through to the repository's rule.
 - Only `enclave preset` reads the rules. Plain `enclave` and enclave's own
   project config are unaffected.
 - `--save` rewrites the file in `jq`'s formatting.
-- The rules file widens a session's access like enclave's project config does.
-  It stays outside every worktree, so do not mount enclave's config directory
-  into a session.
+- The rules file widens a session's access like enclave's project config does,
+  and beyond it with CLI-only options such as `--add-sensitive-dir`. It
+  stays outside every worktree, so do not mount enclave's config directory into
+  a session.
 - A session that can write a repository's git directory can list other
   directories as its worktrees, as `git worktree add` does. A directory listed
   that way, and also writable by a session, then matches that repository's
