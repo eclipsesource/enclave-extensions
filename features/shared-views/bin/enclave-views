@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 EclipseSource GmbH and others.
+#
+# This program and the accompanying materials are made available under the
+# terms of the MIT License, which is available in the project root.
+#
+# SPDX-License-Identifier: MIT
+
+"""enclave-views: manage the HTML views this session shares with the user.
+
+Views live in <state dir>/views/<id>/ (the state dir is /tmp/enclave-shared-views,
+the directory of the contract's keyPath), one directory per view with
+index.html as its entry point and meta.json beside it.
+enclave-shared-views-server serves them; the user opens them on the host with
+`enclave shared-views`.
+
+This CLI only touches files; apart from `status` it works whether or not the
+server is up. ENCLAVE_SHARED_VIEWS_CONTRACT, ENCLAVE_SHARED_VIEWS_DIR and
+ENCLAVE_SHARED_VIEWS_PORT override the contract, state dir and port for tests.
+"""
+
+import os
+import sys
+
+# The module directory is root-owned when installed and the feature source
+# when tested; neither should get a bytecode cache.
+sys.dont_write_bytecode = True
+_bin_dir = os.path.dirname(os.path.realpath(__file__))
+for _dir in (os.path.join(os.path.dirname(_bin_dir), "lib"), "/usr/local/lib/enclave-shared-views"):
+    if os.path.isfile(os.path.join(_dir, "shared_views_common.py")):
+        sys.path.insert(0, _dir)
+        break
+
+import argparse  # noqa: E402
+import datetime  # noqa: E402
+import http.client  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import secrets  # noqa: E402
+import shutil  # noqa: E402
+import stat  # noqa: E402
+import tempfile  # noqa: E402
+
+import shared_views_common as common  # noqa: E402
+
+HOST_HINT = "Tell the user to run `enclave shared-views` on their host (outside the sandbox) to open it."
+
+
+class UsageError(Exception):
+    pass
+
+
+def warn(message):
+    print("enclave-views: warning: " + message, file=sys.stderr)
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def too_large(label, limit):
+    return UsageError(
+        "%s is larger than %g MiB, which the host viewer refuses" % (label, limit / (1024 * 1024))
+    )
+
+
+def slugify(title):
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    slug = slug[: common.ID_MAX].rstrip("-")
+    return slug or "view"
+
+
+class Views:
+    """The session's views directory, under the contract's rules."""
+
+    def __init__(self, contract):
+        self.contract = contract
+        self.paths = common.Paths(contract)
+        self.dir = self.paths.views_dir
+
+    def path(self, view_id):
+        return os.path.join(self.dir, view_id)
+
+    def unique_id(self, base):
+        """First free id among base, base-2, base-3, ... (kept within ID_MAX chars)."""
+        if not os.path.lexists(self.path(base)):
+            return base
+        n = 2
+        while True:
+            suffix = "-%d" % n
+            candidate = base[: common.ID_MAX - len(suffix)].rstrip("-") + suffix
+            if not os.path.lexists(self.path(candidate)):
+                return candidate
+            n += 1
+
+    def check_file(self, rel, size):
+        """Reject files the host cannot serve at all; warn on unservable types."""
+        if size > self.contract.max_file_bytes:
+            raise too_large(rel, self.contract.max_file_bytes)
+        ext = os.path.splitext(rel)[1].lower()
+        if ext not in self.contract.servable_extensions:
+            warn(
+                "%s will not be served: the host viewer only serves %s"
+                % (rel, ", ".join(sorted(self.contract.servable_extensions)))
+            )
+
+    def copy_dir(self, src, dest):
+        """Copy the regular files of src into dest.
+
+        Symlinks and special files are skipped (never followed: a link could
+        pull in files from anywhere in the container), as are names the host
+        proxy would not forward, dot-files included.
+        """
+        if not os.path.isdir(src):
+            raise UsageError("--dir %s is not a directory" % src)
+        index = os.path.join(src, "index.html")
+        try:
+            st = os.lstat(index)
+        except FileNotFoundError:
+            raise UsageError("--dir %s has no index.html" % src)
+        if not stat.S_ISREG(st.st_mode):
+            raise UsageError("%s must be a regular file (not a symlink)" % index)
+        if os.path.lexists(os.path.join(src, "meta.json")):
+            raise UsageError(
+                "--dir %s contains meta.json, which is reserved for the view's metadata" % src
+            )
+
+        skipped = []
+        for root, dirs, files in os.walk(src, followlinks=False):
+            rel_root = os.path.relpath(root, src)
+            rel_parts = [] if rel_root == "." else rel_root.split(os.sep)
+            keep_dirs = []
+            for d in sorted(dirs):
+                rel = "/".join(rel_parts + [d])
+                if os.path.islink(os.path.join(root, d)):
+                    skipped.append(rel + " (symlink)")
+                elif not self.contract.segments_ok(rel_parts + [d]):
+                    skipped.append(rel + "/ (name not servable)")
+                # Files inside need one more path level than the directory.
+                elif len(rel_parts) + 2 > self.contract.max_depth:
+                    skipped.append(rel + "/ (nested too deep)")
+                else:
+                    keep_dirs.append(d)
+            dirs[:] = keep_dirs
+            for name in sorted(files):
+                rel = "/".join(rel_parts + [name])
+                path = os.path.join(root, name)
+                st = os.lstat(path)
+                if stat.S_ISLNK(st.st_mode):
+                    skipped.append(rel + " (symlink)")
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    skipped.append(rel + " (not a regular file)")
+                    continue
+                if not self.contract.segments_ok(rel_parts + [name]):
+                    skipped.append(rel + " (name not servable)")
+                    continue
+                self.check_file(rel, st.st_size)
+                target = os.path.join(dest, *rel_parts, name)
+                os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+                # copyfile, not copy2: content only, no source permissions.
+                shutil.copyfile(path, target, follow_symlinks=False)
+        for entry in skipped:
+            warn("skipped " + entry)
+
+    def read_limited(self, stream, label):
+        limit = self.contract.max_file_bytes
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise too_large(label, limit)
+        return data
+
+    def write_index(self, dest, data, label):
+        if not data.strip():
+            raise UsageError("%s is empty" % label)
+        with open(os.path.join(dest, "index.html"), "wb") as f:
+            f.write(data)
+
+
+def cmd_add(views, args):
+    contract = views.contract
+    title = args.title.strip()
+    if not title:
+        raise UsageError("--title must not be empty")
+    if len(title) > contract.max_title:
+        raise UsageError("--title is longer than %d characters" % contract.max_title)
+    description = (args.description or "").strip()
+    if len(description) > contract.max_description:
+        raise UsageError("--description is longer than %d characters" % contract.max_description)
+    if args.id is not None and not contract.id_ok(args.id):
+        raise UsageError(
+            "invalid --id %r: use 1-%d of a-z, 0-9 and '-', starting with a letter or digit"
+            % (args.id, common.ID_MAX)
+        )
+    if args.file is None and args.dir is None and sys.stdin.isatty():
+        raise UsageError("give the view as --file, --dir, or on stdin")
+
+    os.makedirs(views.dir, mode=0o700, exist_ok=True)
+    same_title = []
+    if args.id is None:
+        # An id derived from the title never silently replaces another view.
+        view_id = views.unique_id(slugify(title))
+        if not contract.id_ok(view_id):
+            raise UsageError("cannot derive a view id from the title; pass --id")
+        same_title = [v["id"] for v in common.list_views(contract, views.dir) if v["title"] == title]
+    else:
+        view_id = args.id
+    final = views.path(view_id)
+    replacing = os.path.lexists(final)
+    previous = common.read_meta(contract, final, view_id) if common.is_view_dir(final) else None
+
+    # Build the new view next to the final location and swap it in with
+    # renames, so the server never serves a half-written view. The dot prefix
+    # keeps it out of the listing.
+    staging = tempfile.mkdtemp(prefix=".tmp-%s-" % view_id, dir=views.dir)
+    try:
+        if args.dir is not None:
+            views.copy_dir(args.dir, staging)
+        elif args.file is not None:
+            try:
+                with open(args.file, "rb") as f:
+                    views.write_index(staging, views.read_limited(f, args.file), args.file)
+            except OSError as e:
+                raise UsageError("cannot read --file %s: %s" % (args.file, e.strerror))
+        else:
+            views.write_index(staging, views.read_limited(sys.stdin.buffer, "stdin"), "stdin")
+
+        stamp = now()
+        meta = {
+            "id": view_id,
+            "title": title,
+            "description": description,
+            "created": previous["created"] if previous and previous["created"] else stamp,
+            "updated": stamp,
+        }
+        with open(os.path.join(staging, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+            f.write("\n")
+
+        old = None
+        if replacing:
+            old = views.path(".old-%s-%s" % (view_id, secrets.token_hex(4)))
+            os.rename(final, old)
+        os.rename(staging, final)
+        staging = None
+        if old is not None:
+            remove_path(old)
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+
+    if same_title:
+        warn(
+            'a view titled "%s" already exists (id %s); pass --id %s to replace it'
+            % (title, same_title[0], same_title[0])
+        )
+    print("%s view %s" % ("Replaced" if replacing else "Added", view_id))
+    print(HOST_HINT)
+    return 0
+
+
+def remove_path(path):
+    if os.path.islink(path) or not os.path.isdir(path):
+        os.unlink(path)
+    else:
+        shutil.rmtree(path)
+
+
+def cmd_rm(views, args):
+    if not views.contract.id_ok(args.id):
+        raise UsageError("invalid id %r" % args.id)
+    path = views.path(args.id)
+    if not os.path.lexists(path):
+        raise UsageError("no view %s" % args.id)
+    remove_path(path)
+    print("Removed view %s" % args.id)
+    return 0
+
+
+def cmd_ls(views, args):
+    listing = common.list_views(views.contract, views.dir)
+    if args.json:
+        json.dump({"views": listing}, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+    if not listing:
+        print("No views. Add one with: enclave-views add --title TITLE --file view.html")
+        return 0
+    width = max(len(v["id"]) for v in listing)
+    for v in listing:
+        print("%-*s  %s  %s" % (width, v["id"], v["updated"], v["title"]))
+    return 0
+
+
+def cmd_status(views, args):
+    contract, paths = views.contract, views.paths
+    port = common.server_port(contract)
+    key = common.read_key(contract, paths)
+    print("state dir: %s" % paths.state_dir)
+    print("key:       %s" % ("present" if key else "missing (the server creates it on start)"))
+    print("views:     %d" % len(common.list_views(contract, views.dir)))
+
+    up = False
+    detail = ""
+    if key:
+        # http.client, not urllib: urllib honours HTTP(S)_PROXY and could hand
+        # the key to a proxy.
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            conn.request("GET", "/api/views", headers={"Authorization": "Bearer " + key})
+            resp = conn.getresponse()
+            if resp.status == 200:
+                json.loads(resp.read())
+                up = True
+            else:
+                detail = " (HTTP %d)" % resp.status
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            detail = " (%s)" % e
+        finally:
+            conn.close()
+    print("server:    %s on port %d%s" % ("up" if up else "DOWN", port, detail))
+    if not up:
+        print("log:       %s" % os.path.join(paths.log_dir, "server.log"))
+        print("start it:  nohup enclave-shared-views-supervisor >/dev/null 2>&1 &")
+    return 0 if up else 1
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="enclave-views",
+        description="Share HTML views (diagrams, diffs, annotated tables) with the "
+        "user. The user opens them with `enclave shared-views` on the host.",
+    )
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+    sub.required = True
+
+    add = sub.add_parser(
+        "add",
+        help="add a view, or replace the view with the given --id",
+        description="Add a view from an HTML file, a directory with index.html, "
+        "or HTML on stdin. With --id of an existing view, the view is replaced "
+        "(its created time is kept). Without --id a new view is always created.",
+    )
+    add.add_argument("--title", required=True, help="title shown in the list")
+    add.add_argument("--description", help="one or two sentences shown under the title")
+    add.add_argument(
+        "--id",
+        help="view id (1-%d of a-z, 0-9 and '-'); default: derived from the title, "
+        "never replacing an existing view" % common.ID_MAX,
+    )
+    src = add.add_mutually_exclusive_group()
+    src.add_argument("--file", help="HTML file; becomes the view's index.html")
+    src.add_argument(
+        "--dir",
+        help="directory with index.html plus assets; only regular files are copied",
+    )
+    add.set_defaults(func=cmd_add)
+
+    rm = sub.add_parser("rm", help="remove a view")
+    rm.add_argument("id")
+    rm.set_defaults(func=cmd_rm)
+
+    ls = sub.add_parser("ls", help="list views, most recently updated first")
+    ls.add_argument("--json", action="store_true", help="print the list as JSON")
+    ls.set_defaults(func=cmd_ls)
+
+    status = sub.add_parser("status", help="show whether the server is up")
+    status.set_defaults(func=cmd_status)
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    os.umask(0o077)
+    try:
+        views = Views(common.load_contract())
+        return args.func(views, args)
+    except (UsageError, common.ContractError) as e:
+        print("enclave-views: %s" % e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

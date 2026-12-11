@@ -1,0 +1,103 @@
+#!/bin/bash
+# Copyright (C) 2026 EclipseSource GmbH and others.
+#
+# This program and the accompanying materials are made available under the
+# terms of the MIT License, which is available in the project root.
+#
+# SPDX-License-Identifier: MIT
+
+# enclave-shared-views-supervisor keeps enclave-shared-views-server running
+# for the life of the session, restarting it with backoff if it exits. It is
+# the feature's background startup command (spec.yaml), and also what to run
+# by hand if `enclave-views status` reports the server down.
+#
+# The entrypoint discards a background startup command's output (see
+# enclave_run_startup_command in kit-init.sh), so messages go to
+# $LOG_DIR/supervisor.log, and the server's own stdout/stderr (tracebacks of a
+# crash) are appended there too. The server writes its request log to
+# $LOG_DIR/server.log itself.
+set -u
+
+SERVER=/usr/local/bin/enclave-shared-views-server
+
+# The server derives the state dir from the installed contract.json, so it is
+# not spelled out a second time here.
+STATE_DIR="$("$SERVER" --print-state-dir)" || STATE_DIR=""
+if [ -z "$STATE_DIR" ]; then
+    echo "shared-views: cannot determine the state dir" >&2
+    exit 1
+fi
+LOG_DIR="$STATE_DIR/log"
+
+umask 077
+mkdir -p "$STATE_DIR" "$LOG_DIR" || exit 1
+chmod 700 "$STATE_DIR"
+
+log() {
+    printf 'shared-views: %s\n' "$*" | tee -a "$LOG_DIR/supervisor.log" >&2
+}
+
+# Refuse to double-start: a second server would only fail to bind the port.
+# A live PID alone is not proof after PID reuse, so check the command line.
+supervisor_running() {
+    [ -f "$STATE_DIR/supervisor.pid" ] || return 1
+    _pid="$(cat "$STATE_DIR/supervisor.pid" 2>/dev/null)" || return 1
+    case "$_pid" in
+    '' | *[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$_pid" 2>/dev/null || return 1
+    grep -qsa enclave-shared-views-supervisor "/proc/$_pid/cmdline"
+}
+if supervisor_running; then
+    log "supervisor already running (pid $_pid); nothing to do"
+    exit 0
+fi
+echo $$ > "$STATE_DIR/supervisor.pid"
+
+# Stop the server with the supervisor so a manual restart finds the port free.
+_child=""
+cleanup() {
+    trap - EXIT TERM HUP INT
+    [ -z "$_child" ] || kill "$_child" 2>/dev/null
+    wait
+    if [ "$(cat "$STATE_DIR/supervisor.pid" 2>/dev/null)" = "$$" ]; then
+        rm -f "$STATE_DIR/supervisor.pid"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+trap 'exit 130' INT
+
+# Backoff: 2s after a crash, doubling while the server keeps dying fast,
+# capped at a minute, reset once a run lasted that long.
+BACKOFF_MIN=2
+BACKOFF_MAX=60
+LOG_MAX_BYTES=$((1024 * 1024))
+_delay=$BACKOFF_MIN
+
+log "starting $SERVER"
+while :; do
+    _started=$SECONDS
+    # In the background so the TERM trap runs without waiting for the server.
+    "$SERVER" >> "$LOG_DIR/supervisor.log" 2>&1 &
+    _child=$!
+    wait "$_child"
+    _status=$?
+    _child=""
+    if [ $((SECONDS - _started)) -ge "$BACKOFF_MAX" ]; then
+        _delay=$BACKOFF_MIN
+    fi
+    if [ "$(wc -c < "$LOG_DIR/supervisor.log")" -gt "$LOG_MAX_BYTES" ]; then
+        mv -f "$LOG_DIR/supervisor.log" "$LOG_DIR/supervisor.log.1"
+    fi
+    log "server exited (status $_status), restarting in ${_delay}s"
+    sleep "$_delay" &
+    _child=$!
+    wait "$_child"
+    _child=""
+    _delay=$((_delay * 2))
+    if [ "$_delay" -gt "$BACKOFF_MAX" ]; then
+        _delay=$BACKOFF_MAX
+    fi
+done

@@ -1,0 +1,40 @@
+# Copyright (C) 2026 EclipseSource GmbH and others.
+#
+# This program and the accompanying materials are made available under the
+# terms of the MIT License, which is available in the project root.
+#
+# SPDX-License-Identifier: MIT
+
+schemaVersion: "1"
+kind: mixin
+name: shared-views
+displayName: Shared views
+description: >-
+  Lets the agent share HTML views (diagrams, diffs, annotated tables) with the
+  user, opened on the host with `enclave shared-views`. Opt-in.
+defaultEnabled: false
+# install.sh writes to /usr/local and vendors the JS libraries with npm, which
+# Enclave only puts on PATH for root-phase installs.
+needsRoot: true
+failOnInstallError: true
+priority: 80
+commands:
+  startup:
+    - command: [/usr/local/bin/enclave-shared-views-supervisor]
+      background: true
+      description: Shared views server (bearer-key protected)
+ports:
+  # Must match containerPort in contract.json.
+  #
+  # The published port is for the host command only: every request needs the
+  # per-session bearer key, and only the host command's proxy adds the
+  # sandboxing a hostile view needs. Enclave prints "<label> available at
+  # <openUrl>" at session start and shows openUrl in the PORTS column of
+  # `enclave ps` (an empty openUrl falls back to a URL), so openUrl is plain
+  # text that nobody can click. No commas: `enclave ps` joins port entries
+  # with ", ".
+  - container: 7861
+    hostAllocation: auto
+    publish: true
+    label: Shared views
+    openUrl: "port {host_port} (key-protected; open with: enclave shared-views)"
