@@ -1,0 +1,1796 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 EclipseSource GmbH and others.
+#
+# This program and the accompanying materials are made available under the
+# terms of the MIT License, which is available in the project root.
+#
+# SPDX-License-Identifier: MIT
+
+"""`enclave shared-views [container-or-session-name]`
+
+Opens the views an agent shared in a session (diagrams, diffs, annotated
+tables) in a browser on the host. Runs on the host, outside the sandbox,
+because that is where the browser is.
+
+It resolves the published port of the in-container server from
+`enclave ps --json`, reads the per-session bearer key out of the container
+through the engine's non-TTY exec (`enclave exec` always allocates a TTY),
+and serves a small proxy on 127.0.0.1. The browser only ever talks to that
+proxy, never to the container's port, and the key stays in this process.
+
+Everything that comes out of the container is hostile: the key file, the
+view list and every view file. The proxy therefore
+  - serves all routes under a random path key and checks the Host header
+    (DNS rebinding), answers GET/HEAD only,
+  - talks to one fixed upstream with http.client (no redirects followed, no
+    proxy environment honoured), drops every upstream header, sets the
+    content type from an extension whitelist, caps size and time,
+  - forces a sandboxing CSP on every view and library file,
+  - renders the list and the view shell itself, with a nonce CSP, and embeds
+    views in an iframe sandboxed to allow-scripts only.
+Nothing derived from container data is executed or used as a host path.
+
+CSP and the iframe sandbox do not govern WebRTC, prerendering or the
+browser's DNS/TCP preconnects, so a view in an ordinary browser profile can
+still send data out. The browser is therefore a dedicated Chrome, Chromium
+or Edge process with a fresh profile whose only reachable destination is
+this proxy: every other request goes to a proxy port that refuses
+connections, and WebRTC may not use UDP outside that proxy.
+"""
+
+import argparse
+import hmac
+import html
+import http.client
+import ipaddress
+import json
+import os
+import posixpath
+import re
+import secrets
+import selectors
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import NamedTuple
+
+PROG = "shared-views"
+
+
+class Fatal(Exception):
+    """An error that ends the command with a message."""
+
+
+def info(message):
+    print(f"{PROG}: {message}", file=sys.stderr, flush=True)
+
+
+def printable(text, limit=300):
+    """Untrusted text reduced to printable ASCII before it reaches the terminal."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    cleaned = "".join(ch for ch in text if 32 <= ord(ch) < 127)
+    return cleaned[:limit]
+
+
+# ---------------------------------------------------------------------------
+# Contract with the container side
+# ---------------------------------------------------------------------------
+
+# contract.json and the module that checks it are the feature's own files in
+# the user's extension directory, not container data. No bytecode, so no
+# __pycache__ lands in that directory.
+sys.dont_write_bytecode = True
+FEATURE_DIR = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(FEATURE_DIR / "lib"))
+try:
+    import shared_views_common as common
+except ImportError as _exc:
+    sys.exit(f"{PROG}: cannot load {FEATURE_DIR / 'lib'}: {_exc}")
+
+try:
+    CONTRACT = common.Contract.load(FEATURE_DIR / "contract.json")
+except common.ContractError as _exc:
+    sys.exit(f"{PROG}: {_exc}")
+
+CONTAINER_PORT = CONTRACT.container_port
+KEY_PATH = CONTRACT.key_path
+SERVER_LOG = posixpath.join(posixpath.dirname(KEY_PATH), "log", "server.log")
+MAX_BODY = CONTRACT.max_file_bytes
+MAX_VIEWS = CONTRACT.max_views
+MAX_TITLE = CONTRACT.max_title
+MAX_DESCRIPTION = CONTRACT.max_description
+# The only content types the proxy ever serves for view and library files.
+# Upstream's own Content-Type is dropped with every other upstream header.
+CONTENT_TYPES = CONTRACT.content_types
+
+READY_TIMEOUT = 20.0
+POLL_INTERVAL = 0.5
+EXEC_TIMEOUT = 10.0
+EXEC_MAX_OUTPUT = 4096
+
+# Proxy limits. The socket timeout bounds every single read, the deadline the
+# whole upstream exchange, so a container dripping bytes cannot pin a thread.
+UPSTREAM_TIMEOUT = 10.0
+UPSTREAM_DEADLINE = 30.0
+MAX_LIST_BODY = 4 * 1024 * 1024
+MAX_CONCURRENT_UPSTREAM = 8
+CLIENT_TIMEOUT = 30
+# Library files are cached for the proxy's lifetime; views can name any
+# /lib/ path, so the cache as a whole is capped too.
+MAX_LIB_CACHE = 64 * 1024 * 1024
+
+LIVENESS_PROBE_INTERVAL = 3.0
+LIVENESS_GRACE = 30.0
+
+# The browser is started on a one-time URL, so the path key never shows up
+# in a process list.
+LAUNCH_TTL = 60.0
+
+ISO_TS_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})?"
+)
+# C0/C1 controls (tab and newline survive in descriptions) and the bidi
+# overrides and isolates, which can make a title read differently than it is.
+_STRIP_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+PATH_CHARS_RE = re.compile(r"/[A-Za-z0-9._/-]*")
+
+# Bindings that listen on every interface; they are still reached through
+# loopback.
+WILDCARD_HOSTS = ("0.0.0.0", "::", "[::]")
+
+PERMISSIONS_POLICY = ", ".join(
+    f"{feature}=()"
+    for feature in (
+        "accelerometer",
+        "autoplay",
+        "camera",
+        "clipboard-read",
+        "clipboard-write",
+        "display-capture",
+        "encrypted-media",
+        "geolocation",
+        "gyroscope",
+        "hid",
+        "idle-detection",
+        "magnetometer",
+        "microphone",
+        "midi",
+        "payment",
+        "publickey-credentials-get",
+        "screen-wake-lock",
+        "serial",
+        "usb",
+        "xr-spatial-tracking",
+    )
+)
+
+# Every view and library response. `sandbox allow-scripts` gives the document
+# an opaque origin even when it is opened directly rather than in the shell's
+# iframe; connect-src and the absence of any remote source keep it from
+# talking to anything but this proxy. Frames may only load view files, never
+# data: or blob: documents, and plugins are off.
+RAW_CSP = (
+    "sandbox allow-scripts; "
+    "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; "
+    "connect-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "form-action 'none'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'self'; "
+    "frame-src 'self'; "
+    "child-src 'self'; "
+    "object-src 'none'; "
+    "worker-src 'self' blob:"
+)
+
+# Plain answers from the proxy itself (errors, redirects, the JSON list).
+PLAIN_CSP = "default-src 'none'; frame-ancestors 'none'; sandbox"
+# Errors for view and library files can end up inside the view iframe, so
+# they may be framed by the shell and carry a little style.
+VIEW_ERROR_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'; sandbox"
+# The pages this command renders itself (list and view shell). frame-src
+# 'self' is what keeps the sandboxed view iframe from navigating itself to an
+# external URL: the embedder's policy governs it.
+TRUSTED_CSP = (
+    "default-src 'none'; "
+    "script-src 'nonce-{nonce}'; "
+    "style-src 'nonce-{nonce}'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'; "
+    "form-action 'none'"
+)
+
+COMMON_HEADERS = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+    ("X-DNS-Prefetch-Control", "off"),
+    ("Cache-Control", "no-store"),
+    ("Permissions-Policy", PERMISSIONS_POLICY),
+)
+
+# Cross-Origin-Resource-Policy. Pages and the API are same-origin only. View
+# and library files cannot be: a view runs in an opaque origin (the iframe
+# sandbox and the CSP sandbox both drop allow-same-origin), so its own
+# scripts, styles, images and fonts are cross-origin requests from "null",
+# and CORP same-origin makes the browser discard every one of them (verified
+# in Chrome). The path key already keeps other origins from naming these URLs.
+CORP_SAME_ORIGIN = (("Cross-Origin-Resource-Policy", "same-origin"),)
+CORP_VIEW_FILES = (("Cross-Origin-Resource-Policy", "cross-origin"),)
+
+# Every response the proxy sends is one of these kinds: its CSP and the
+# headers that go with it, on top of COMMON_HEADERS.
+KINDS = {
+    "plain": (PLAIN_CSP, CORP_SAME_ORIGIN),
+    "page": (
+        TRUSTED_CSP,
+        (("Cross-Origin-Opener-Policy", "same-origin"), ("X-Frame-Options", "DENY")) + CORP_SAME_ORIGIN,
+    ),
+    "file": (RAW_CSP, CORP_VIEW_FILES),
+    "view_error": (VIEW_ERROR_CSP, CORP_SAME_ORIGIN),
+}
+
+TEXT = "text/plain; charset=utf-8"
+HTML = "text/html; charset=utf-8"
+
+# Which Sec-Fetch-Dest values may load a file, by extension. A document type
+# loaded as the top-level page ("open frame in new tab") would be its own top
+# window and free to navigate anywhere, past the shell's frame-src; inside
+# <object> or <embed> it would escape the iframe sandbox attribute. So HTML
+# loads only into an iframe and SVG only as an image or into an iframe; a
+# request without the header (old browsers) gets neither.
+DOCUMENT_DESTS = {"html": ("iframe",), "svg": ("image", "iframe")}
+
+
+# ---------------------------------------------------------------------------
+# Session resolution
+# ---------------------------------------------------------------------------
+
+
+class Binding(NamedTuple):
+    """One container publishing the server port."""
+
+    name: str
+    session_name: str
+    project_hash: str
+    host_ip: str
+    host_port: str
+
+    def label(self):
+        if self.session_name and self.session_name != self.name:
+            return printable(f"{self.session_name} ({self.name})")
+        return printable(self.name)
+
+
+def _str(value):
+    return value if isinstance(value, str) else ""
+
+
+def bindings_from_ps(sessions):
+    """One Binding per container publishing CONTAINER_PORT over TCP.
+
+    `enclave ps` lists every binding, and a wildcard publish on an
+    IPv6-enabled engine has two (0.0.0.0 and [::]), so one is picked per
+    container, IPv4 first. A session without this feature publishes no such
+    binding, which is what separates "no session" from "session without the
+    feature" in the errors.
+    """
+    rows = []
+    if not isinstance(sessions, list):
+        return rows
+    for session in sessions:
+        if not isinstance(session, dict):
+            continue
+        name = _str(session.get("name"))
+        if not name:
+            continue
+        ports = session.get("ports")
+        if not isinstance(ports, list):
+            ports = []
+        candidates = [
+            p
+            for p in ports
+            if isinstance(p, dict)
+            and _str(p.get("containerPort")) == str(CONTAINER_PORT)
+            and _str(p.get("hostPort")) != ""
+            and _str(p.get("protocol")) in ("", "tcp")
+        ]
+        if not candidates:
+            continue
+        ipv4 = [p for p in candidates if ":" not in _str(p.get("hostIP"))]
+        chosen = (ipv4 + candidates)[0]
+        rows.append(
+            Binding(
+                name,
+                _str(session.get("sessionName")),
+                _str(session.get("projectHash")),
+                _str(chosen.get("hostIP")),
+                _str(chosen.get("hostPort")),
+            )
+        )
+    rows.sort(key=lambda b: b.name)
+    return rows
+
+
+def _names(rows):
+    return "\n".join(f"  {printable(b.name)}" for b in rows)
+
+
+def select_binding(rows, requested, project_hash, sessions, verb):
+    """Pick the binding for the requested name or the current project, or raise Fatal."""
+    if requested:
+        # A container name is unique across projects and resolves verbatim,
+        # as it does in attach, stop, and theia. A session name is matched
+        # afterwards, preferring this project's sessions.
+        matched = [b for b in rows if b.name == requested]
+        if not matched:
+            matched = [
+                b for b in rows if b.session_name == requested and b.project_hash == project_hash
+            ]
+        if not matched:
+            matched = [b for b in rows if b.session_name == requested]
+        if not matched:
+            raise Fatal(
+                f'no running enclave container named "{printable(requested)}" with shared views '
+                f"(`{verb} ps` lists the running ones)"
+            )
+        if len(matched) > 1:
+            raise Fatal(
+                f'several containers match "{printable(requested)}". '
+                "Pass a container name explicitly:\n" + _names(matched)
+            )
+        return matched[0]
+
+    matched = [b for b in rows if b.project_hash == project_hash]
+    if not matched:
+        other = sorted(
+            printable(_str(s.get("name")))
+            for s in (sessions if isinstance(sessions, list) else [])
+            if isinstance(s, dict) and _str(s.get("projectHash")) == project_hash
+        )
+        other = [o for o in other if o]
+        if other:
+            raise Fatal(
+                "no running enclave container for this project has shared views. "
+                f"Restart with `{verb} --features +shared-views` (running: {' '.join(other)})"
+            )
+        raise Fatal(
+            "no running enclave container for this project "
+            f"(start one with `{verb} --features +shared-views`)"
+        )
+    if len(matched) > 1:
+        raise Fatal(
+            "multiple running enclave containers with shared views. "
+            "Pass a container or session name explicitly:\n" + _names(matched)
+        )
+    return matched[0]
+
+
+def upstream_host(host_ip):
+    """The address to connect to for a published binding, loopback only.
+
+    The feature publishes on the host loopback. A wildcard binding (only
+    possible with an explicit user -p) still reaches the server through
+    loopback, so that is used. Any other address is refused: the bearer key
+    must not leave this machine.
+    """
+    if host_ip == "" or host_ip in WILDCARD_HOSTS:
+        return "127.0.0.1"
+    candidate = host_ip[1:-1] if host_ip.startswith("[") and host_ip.endswith("]") else host_ip
+    try:
+        address = ipaddress.ip_address(candidate)
+    except ValueError:
+        raise Fatal(f"published address {printable(host_ip)!r} is not an IP address") from None
+    if not address.is_loopback:
+        raise Fatal(
+            f"the shared-views port is published on {address}, not on loopback; "
+            "refusing to send the session key there"
+        )
+    return str(address)
+
+
+def parse_port(value):
+    if not isinstance(value, str) or not value.isdigit() or len(value) > 5:
+        raise Fatal(f"invalid published port {printable(str(value))!r}")
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise Fatal(f"invalid published port {port}")
+    return port
+
+
+# Container and user names as docker and podman allow them. Checked before a
+# name goes into an engine argv, so it can never be read as a flag.
+CONTAINER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+USER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?")
+
+
+def run_json(argv):
+    try:
+        proc = subprocess.run(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Fatal(f"cannot run {argv[0]}: {exc}") from None
+    if proc.returncode != 0:
+        detail = printable(proc.stderr)
+        raise Fatal(f"`{' '.join(argv)}` failed" + (f": {detail}" if detail else ""))
+    try:
+        return json.loads(proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Fatal(f"`{' '.join(argv)}` did not print JSON") from None
+
+
+def inspect_container(container):
+    """(engine, inspect object) for the engine that actually holds the container.
+
+    `enclave exec` always allocates a TTY, which a key read cannot use, so the
+    read goes through the engine itself. Trying both covers docker, rootless
+    podman, and the podman-docker shim without duplicating enclave's backend
+    resolution here.
+    """
+    for engine in ("docker", "podman"):
+        try:
+            data = run_json([engine, "container", "inspect", container])
+        except Fatal:
+            continue
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return engine, data[0]
+        return engine, {}
+    raise Fatal(f'neither docker nor podman knows a container named "{printable(container)}"')
+
+
+def exec_user(inspect):
+    """The user the session's processes run as, for the key read.
+
+    Enclave creates the container with the image user ("agent"), or as root
+    when it remaps the runtime UID; then the entrypoint drops to the user it
+    passes in USER. The key file is that user's, mode 0600, so reading it as
+    that user needs no more privilege than the session has.
+    """
+    config = inspect.get("Config") if isinstance(inspect, dict) else None
+    config = config if isinstance(config, dict) else {}
+    user = _str(config.get("User"))
+    if user.split(":", 1)[0] in ("", "root", "0"):
+        env = config.get("Env")
+        for entry in env if isinstance(env, list) else []:
+            if isinstance(entry, str) and entry.startswith("USER="):
+                candidate = entry[len("USER=") :]
+                if USER_RE.fullmatch(candidate) and candidate != "root":
+                    return candidate
+        return user or "root"
+    if not USER_RE.fullmatch(user):
+        raise Fatal(f"unexpected container user {printable(user)!r}")
+    return user
+
+
+def exec_read(argv, timeout=EXEC_TIMEOUT):
+    """Run argv, return (returncode, combined output), reading at most EXEC_MAX_OUTPUT+1 bytes.
+
+    The container can replace the key file with anything, including something
+    huge, so the read is bounded instead of buffering whatever comes back.
+    """
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    )
+    out = bytearray()
+    deadline = time.monotonic() + timeout
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ)
+    try:
+        while len(out) <= EXEC_MAX_OUTPUT:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not sel.select(remaining):
+                break
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            out += chunk
+    finally:
+        sel.close()
+        if proc.poll() is None and (len(out) > EXEC_MAX_OUTPUT or time.monotonic() >= deadline):
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+    if len(out) > EXEC_MAX_OUTPUT:
+        return 1, b"output too large"
+    return proc.returncode, bytes(out)
+
+
+def probe_port(host, port):
+    try:
+        with socket.create_connection((host, port), timeout=1.0):
+            return True
+    except OSError:
+        return False
+
+
+def validate_key(raw):
+    """The key file's content, if it matches the contract's key pattern.
+
+    The session can rewrite the file, so its content is untrusted. Only a
+    trailing newline is tolerated.
+    """
+    text = raw.decode("ascii", "replace") if isinstance(raw, bytes) else raw
+    text = text.rstrip("\n")
+    return text if CONTRACT.key_ok(text) else None
+
+
+def wait_for_key(engine, container, user, host, port):
+    """Read and validate the key once the server listens.
+
+    The server starts in the background, so `enclave shared-views` right after
+    `enclave run` can legitimately arrive before it is up. It writes the key
+    before it binds, so a port that accepts connections means the key is
+    there to read.
+
+    /bin/cat follows a symlink at the key path. That is harmless: it runs as
+    the session user, who can read whatever the link points to anyway, and
+    the output is only used when it is a valid key.
+    """
+    argv = [engine, "exec", f"--user={user}", container, "/bin/cat", KEY_PATH]
+    notified = False
+    deadline = time.monotonic() + READY_TIMEOUT
+    while True:
+        if not probe_port(host, port):
+            last_error = f"cannot connect to {host}:{port}"
+        else:
+            try:
+                code, out = exec_read(argv)
+            except OSError as exc:
+                code, out = 1, str(exc).encode()
+            if code != 0:
+                last_error = f"read {KEY_PATH} in {printable(container)}: {printable(out)}"
+            else:
+                key = validate_key(out)
+                if key is not None:
+                    return key
+                last_error = f"{KEY_PATH} does not hold a valid key"
+
+        if time.monotonic() >= deadline:
+            raise Fatal(
+                f"the shared-views server of {printable(container)} is not ready after "
+                f"{int(READY_TIMEOUT)}s: {last_error} "
+                f"(check {SERVER_LOG} in the session)"
+            )
+        if not notified:
+            info(f"waiting for the shared-views server of {printable(container)} to come up")
+            notified = True
+        time.sleep(POLL_INTERVAL)
+
+
+def resolve_session(requested, enclave_bin):
+    """Return (binding, upstream) for the requested session."""
+    verb = os.path.basename(enclave_bin)
+    config = run_json([enclave_bin, "config", "--json"])
+    paths = config.get("paths") if isinstance(config, dict) else None
+    project_config = _str(paths.get("project")) if isinstance(paths, dict) else ""
+    if not project_config:
+        raise Fatal("cannot resolve the current project")
+    project_hash = os.path.basename(os.path.dirname(project_config))
+
+    sessions = run_json([enclave_bin, "ps", "--json"])
+    rows = bindings_from_ps(sessions)
+    binding = select_binding(rows, requested, project_hash, sessions, verb)
+
+    if not CONTAINER_NAME_RE.fullmatch(binding.name):
+        raise Fatal(f"unexpected container name {printable(binding.name)!r}")
+    host = upstream_host(binding.host_ip)
+    if binding.host_ip in WILDCARD_HOSTS:
+        info(
+            f"the shared-views port of {binding.name} is published on {binding.host_ip}, "
+            "so it is reachable beyond this machine (the bearer key still guards it)"
+        )
+    port = parse_port(binding.host_port)
+    # The key lives in the container `enclave ps` names, the one running the
+    # tool. Under network isolation the publish sits on the gateway, which
+    # shares its network namespace, not its filesystem.
+    engine, inspect = inspect_container(binding.name)
+    key = wait_for_key(engine, binding.name, exec_user(inspect), host, port)
+    return binding, Upstream(host, port, key)
+
+
+def session_present(enclave_bin, container_name):
+    """False when `enclave ps` no longer lists the container, None if unknown."""
+    try:
+        sessions = run_json([enclave_bin, "ps", "--json"])
+    except Fatal:
+        return None
+    if not isinstance(sessions, list):
+        return None
+    return any(isinstance(s, dict) and s.get("name") == container_name for s in sessions)
+
+
+# ---------------------------------------------------------------------------
+# Upstream access
+# ---------------------------------------------------------------------------
+
+
+class UpstreamError(Exception):
+    """Upstream failed or answered something the proxy does not accept."""
+
+
+class UpstreamNotFound(Exception):
+    """Upstream answered 404."""
+
+
+class Upstream:
+    """The one fixed upstream: the session's server behind its published port."""
+
+    def __init__(self, host, port, key):
+        self.host = host
+        self.port = port
+        self._key = key
+        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT_UPSTREAM)
+        # The key was just read from a listening server.
+        self.last_ok = time.monotonic()
+
+    def _host_header(self):
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{host}:{self.port}"
+
+    def get(self, path, max_bytes=MAX_BODY):
+        """GET path from upstream and return the body, or raise.
+
+        http.client is used directly: it follows no redirects and ignores
+        HTTP(S)_PROXY, where urllib would honour both.
+        """
+        if not PATH_CHARS_RE.fullmatch(path):
+            raise UpstreamError("bad upstream path")
+        if not self._slots.acquire(timeout=UPSTREAM_TIMEOUT):
+            raise UpstreamError("too many concurrent upstream requests")
+        try:
+            body = self._get(path, max_bytes)
+        finally:
+            self._slots.release()
+        self.last_ok = time.monotonic()
+        return body
+
+    def _get(self, path, max_bytes):
+        deadline = time.monotonic() + UPSTREAM_DEADLINE
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=UPSTREAM_TIMEOUT)
+        expired = threading.Event()
+        watchdog = None
+        try:
+            conn.connect()
+            # Kept apart from conn.sock, which http.client drops once the
+            # response header says the connection will close.
+            sock = conn.sock
+
+            def expire():
+                # Wakes whatever read is blocked, headers included: a socket
+                # timeout alone restarts with every byte that trickles in.
+                expired.set()
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+            watchdog = threading.Timer(max(0.0, deadline - time.monotonic()), expire)
+            watchdog.daemon = True
+            watchdog.start()
+            conn.putrequest("GET", path, skip_host=True, skip_accept_encoding=True)
+            conn.putheader("Host", self._host_header())
+            conn.putheader("Authorization", f"Bearer {self._key}")
+            conn.putheader("Accept-Encoding", "identity")
+            conn.putheader("Connection", "close")
+            conn.endheaders()
+            resp = conn.getresponse()
+            if resp.status == 404:
+                raise UpstreamNotFound()
+            if resp.status != 200:
+                # 3xx included: redirects are never followed.
+                raise UpstreamError(f"upstream answered {resp.status}")
+            encoding = (resp.getheader("Content-Encoding") or "identity").strip().lower()
+            if encoding != "identity":
+                raise UpstreamError("upstream sent an encoded body")
+            length = resp.getheader("Content-Length")
+            if length is not None:
+                length = length.strip()
+                if not length.isdigit() or int(length) > max_bytes:
+                    raise UpstreamError("upstream body too large")
+            body = bytearray()
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                body += chunk
+                if len(body) > max_bytes:
+                    raise UpstreamError("upstream body too large")
+            # A shutdown at the deadline reads as a clean end of the body.
+            if expired.is_set():
+                raise UpstreamError("upstream too slow")
+            return bytes(body)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise UpstreamError("upstream too slow" if expired.is_set() else str(exc)) from None
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
+            conn.close()
+
+    def alive(self):
+        try:
+            self.get("/api/views", MAX_LIST_BODY)
+            return True
+        except (UpstreamError, UpstreamNotFound):
+            return False
+
+
+class LibCache:
+    """Library files by upstream path, up to MAX_LIB_CACHE bytes in total."""
+
+    def __init__(self):
+        self._files = {}
+        self._size = 0
+        self._lock = threading.Lock()
+
+    def get(self, path):
+        with self._lock:
+            return self._files.get(path)
+
+    def put(self, path, body):
+        with self._lock:
+            if path not in self._files and self._size + len(body) <= MAX_LIB_CACHE:
+                self._files[path] = body
+                self._size += len(body)
+
+
+def _clean_text(value, limit, multiline=False):
+    if not isinstance(value, str):
+        return None
+    text = _STRIP_RE.sub("", value)
+    if not multiline:
+        text = text.replace("\t", " ").replace("\n", " ")
+    return text[:limit]
+
+
+def _clean_timestamp(value):
+    if isinstance(value, str) and len(value) <= 40 and ISO_TS_RE.fullmatch(value):
+        return value
+    return None
+
+
+def validate_views(raw):
+    """Parse upstream's view list and re-serialize only known, valid fields.
+
+    Entries with an invalid or duplicate id are dropped; invalid fields fall
+    back to safe values; strings are stripped of control characters and
+    capped. Raises UpstreamError when the document itself is malformed.
+    """
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise UpstreamError("view list is not JSON") from None
+    views = data.get("views") if isinstance(data, dict) else None
+    if not isinstance(views, list):
+        raise UpstreamError("view list has no views array")
+    out = []
+    seen = set()
+    for entry in views:
+        if len(out) >= MAX_VIEWS:
+            break
+        if not isinstance(entry, dict):
+            continue
+        view_id = entry.get("id")
+        if not CONTRACT.id_ok(view_id) or view_id in seen:
+            continue
+        seen.add(view_id)
+        title = _clean_text(entry.get("title"), MAX_TITLE)
+        description = _clean_text(entry.get("description"), MAX_DESCRIPTION, multiline=True)
+        out.append(
+            {
+                "id": view_id,
+                "title": title if title and title.strip() else view_id,
+                "description": description or "",
+                "created": _clean_timestamp(entry.get("created")),
+                "updated": _clean_timestamp(entry.get("updated")),
+            }
+        )
+    return {"views": out}
+
+
+def extension(segment):
+    return segment.rsplit(".", 1)[1].lower() if "." in segment else ""
+
+
+def fetch_dest_allowed(ext, dest):
+    """Whether a file with this extension may load for this Sec-Fetch-Dest."""
+    if ext in DOCUMENT_DESTS:
+        return dest in DOCUMENT_DESTS[ext]
+    return dest != "document"
+
+
+# ---------------------------------------------------------------------------
+# Trusted pages
+# ---------------------------------------------------------------------------
+
+BASE_CSS = """
+:root {
+  color-scheme: light dark;
+  --bg: #f7f7f8; --fg: #1d1d1f; --muted: #6b6b73; --card: #ffffff;
+  --border: #e2e2e6; --accent: #2f6fde; --hover: #f0f3fa; --warn: #a15c00;
+  --warn-bg: #fff4e0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #17171a; --fg: #e8e8ea; --muted: #9a9aa3; --card: #1f1f23;
+    --border: #2e2e34; --accent: #7aa7ff; --hover: #26262c; --warn: #f0b35a;
+    --warn-bg: #2e2512;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--bg); color: var(--fg);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, Cantarell,
+        "Noto Sans", "Helvetica Neue", Arial, sans-serif;
+}
+a { color: var(--accent); }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+code { font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+header {
+  display: flex; align-items: center; gap: 12px;
+  padding: 0 16px; height: 44px; border-bottom: 1px solid var(--border);
+  background: var(--card);
+}
+header h1 { font-size: 15px; font-weight: 600; margin: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+header .session { color: var(--muted); font-size: 13px; margin-left: auto;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40%; }
+header .back { text-decoration: none; white-space: nowrap; }
+.status { font-size: 12px; color: var(--warn); background: var(--warn-bg);
+  border-radius: 10px; padding: 1px 8px; white-space: nowrap; }
+.status:empty { padding: 0; }
+"""
+
+LIST_CSS = """
+main { max-width: 760px; margin: 24px auto; padding: 0 16px; }
+.list { display: flex; flex-direction: column; gap: 8px; list-style: none; margin: 0; padding: 0; }
+.item { display: block; text-decoration: none; color: inherit; background: var(--card);
+  border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+.item:hover { background: var(--hover); border-color: var(--accent); }
+.item:focus-visible { background: var(--hover); border-color: var(--accent);
+  outline: 2px solid var(--accent); outline-offset: 2px; }
+.item .title { font-weight: 600; overflow-wrap: anywhere; }
+.item .meta { display: flex; gap: 12px; color: var(--muted); font-size: 12px; }
+.item .id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere; }
+.item .time { margin-left: auto; white-space: nowrap; }
+.item .desc { color: var(--muted); font-size: 14px; margin-top: 4px;
+  white-space: pre-line; overflow-wrap: anywhere; display: -webkit-box;
+  -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.msg { color: var(--muted); text-align: center; padding: 48px 0; margin: 0; display: none; }
+body[data-state="loading"] .msg-loading,
+body[data-state="down"].unloaded .msg-down,
+body[data-state="gone"] .msg-gone,
+body[data-state="ok"].is-empty .msg-empty { display: block; }
+body[data-state="gone"] .msg-gone { padding: 12px 0 20px; }
+"""
+
+SHELL_CSS = """
+html, body { height: 100%; }
+body { display: flex; flex-direction: column; }
+header { flex: none; }
+.note { font-size: 12px; color: var(--muted); white-space: nowrap; }
+iframe { flex: 1; width: 100%; border: 0; display: block; background: #fff; }
+"""
+
+# Shared by both pages. startPolling fetches the view list every two seconds
+# while the page is visible and reports each outcome: "ok", "down" (the proxy
+# answers but the session does not) or "gone" (the proxy itself does not
+# answer, twice in a row; it exits once the session is gone, so polling
+# stops for good).
+POLL_JS = r"""
+  function startPolling(url, onViews, onState) {
+    var timer = null, busy = false, stopped = false, misses = 0;
+    function poll() {
+      timer = null;
+      busy = true;
+      fetch(url, { cache: "no-store", credentials: "same-origin" })
+        .then(function (r) {
+          misses = 0;
+          if (!r.ok) return "down";
+          return r.json().then(function (data) {
+            onViews((data && Array.isArray(data.views)) ? data.views : []);
+            return "ok";
+          });
+        }, function () { misses += 1; return misses >= 2 ? "gone" : "down"; })
+        .catch(function () { return "down"; })
+        .then(function (state) {
+          busy = false;
+          stopped = state === "gone";
+          onState(state);
+          if (!stopped && !document.hidden) timer = setTimeout(poll, 2000);
+        });
+    }
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden || stopped || busy) return;
+      clearTimeout(timer);
+      poll();
+    });
+    poll();
+  }
+"""
+
+LIST_JS = r"""
+(function () {
+  "use strict";
+  var ID = new RegExp(__ID_PATTERN__);
+  var body = document.body;
+  var list = document.getElementById("list");
+  var status = document.getElementById("status");
+  var lastJson = null;
+  var views = [];
+__POLL_JS__
+  function toDate(v) {
+    if (typeof v !== "string") return null;
+    var d = new Date(v);
+    return isNaN(d.getTime()) ? null : d;
+  }
+  function relative(d) {
+    var s = Math.round((Date.now() - d.getTime()) / 1000);
+    if (s < 45) return "just now";
+    var m = Math.round(s / 60);
+    if (m < 60) return m + " min ago";
+    var h = Math.round(m / 60);
+    if (h < 24) return h + " h ago";
+    var days = Math.round(h / 24);
+    if (days < 14) return days + (days === 1 ? " day ago" : " days ago");
+    return d.toLocaleDateString();
+  }
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text) e.textContent = text;
+    return e;
+  }
+  function updateTimes() {
+    var nodes = list.querySelectorAll(".time");
+    for (var i = 0; i < nodes.length && i < views.length; i++) {
+      var d = toDate(views[i].updated);
+      nodes[i].textContent = d ? "updated " + relative(d) : "";
+      if (d) nodes[i].title = d.toLocaleString();
+    }
+  }
+  function render() {
+    var items = [];
+    for (var i = 0; i < views.length; i++) {
+      var v = views[i];
+      var a = el("a", "item");
+      a.href = "v/" + encodeURIComponent(v.id);
+      a.appendChild(el("div", "title", v.title || v.id));
+      var meta = el("div", "meta");
+      meta.appendChild(el("span", "id", v.id));
+      meta.appendChild(el("span", "time"));
+      a.appendChild(meta);
+      if (v.description) a.appendChild(el("div", "desc", v.description));
+      var li = el("li");
+      li.appendChild(a);
+      items.push(li);
+    }
+    list.replaceChildren.apply(list, items);
+    body.classList.toggle("is-empty", views.length === 0);
+    updateTimes();
+  }
+  startPolling("api/views", function (vs) {
+    var json = JSON.stringify(vs);
+    if (json !== lastJson) {
+      views = vs.filter(function (v) { return v && typeof v.id === "string" && ID.test(v.id); });
+      lastJson = json;
+      render();
+    } else {
+      updateTimes();
+    }
+    body.classList.remove("unloaded");
+  }, function (state) {
+    body.dataset.state = state;
+    status.textContent = state === "down" ? "session not answering"
+      : state === "gone" ? "not connected" : "";
+  });
+})();
+"""
+
+SHELL_JS = r"""
+(function () {
+  "use strict";
+  var body = document.body;
+  var id = body.dataset.viewId;
+  var command = body.dataset.command;
+  var titleEl = document.getElementById("title");
+  var frame = document.getElementById("view");
+  var note = document.getElementById("note");
+  var status = document.getElementById("status");
+  var seen = body.dataset.known === "1";
+  var missing = !seen;
+  var lastUpdated = null;
+__POLL_JS__
+  startPolling("../api/views", function (vs) {
+    var v = null;
+    for (var i = 0; i < vs.length; i++) if (vs[i] && vs[i].id === id) { v = vs[i]; break; }
+    if (!v) {
+      note.textContent = seen ? "removed by the agent" : "view not found";
+      missing = true;
+      return;
+    }
+    note.textContent = "";
+    titleEl.textContent = v.title || id;
+    document.title = (v.title || id) + " · Shared views";
+    var u = typeof v.updated === "string" ? v.updated : "";
+    if (missing || (lastUpdated !== null && u !== lastUpdated)) frame.src = frame.src;
+    lastUpdated = u;
+    missing = false;
+    seen = true;
+  }, function (state) {
+    status.textContent = state === "down" ? "session not answering"
+      : state === "gone" ? "not connected. Run " + command + " again" : "";
+  });
+})();
+"""
+
+LIST_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="data:,">
+<title>Shared views · {session}</title>
+<style nonce="{nonce}">{css}</style>
+</head>
+<body data-state="loading" class="unloaded">
+<header>
+<h1>Shared views</h1>
+<span role="status"><span id="status" class="status"></span></span>
+<span class="session" title="{session}">{session}</span>
+</header>
+<main>
+<p class="msg msg-gone">This window is no longer connected. Run <code>{command}</code> again.</p>
+<p class="msg msg-loading">Loading views…</p>
+<p class="msg msg-down">The session is not answering. If it was just started, wait a moment; this
+page keeps trying. If it has ended, start it again and run <code>{command}</code>.</p>
+<p class="msg msg-empty">No views yet. Ask the agent to share one, for example: show me that as a diagram.</p>
+<ul id="list" class="list"></ul>
+</main>
+<script nonce="{nonce}">{js}</script>
+</body>
+</html>
+"""
+
+SHELL_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="data:,">
+<title>{title} · Shared views</title>
+<style nonce="{nonce}">{css}</style>
+</head>
+<body data-view-id="{view_id}" data-known="{known}" data-command="{command}">
+<header>
+<a class="back" href="../">← All views</a>
+<h1 id="title">{title}</h1>
+<span id="note" class="note" role="status"></span>
+<span role="status"><span id="status" class="status"></span></span>
+<span class="session" title="{session}">{session}</span>
+</header>
+<iframe id="view" sandbox="allow-scripts" referrerpolicy="no-referrer" title="{title}" src="{src}"></iframe>
+<script nonce="{nonce}">{js}</script>
+</body>
+</html>
+"""
+
+VIEW_ERROR_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>{text}</title>
+<style>:root { color-scheme: light dark; }
+body { margin: 16px; font: 13px/1.4 system-ui, sans-serif; color: #6b6b73; }</style>
+</head><body><p>{text}</p></body></html>
+"""
+
+
+def _fill(template, **values):
+    # str.format would trip over CSS and JS braces, so placeholders are
+    # replaced one by one. Values are escaped by the caller.
+    out = template
+    for name, value in values.items():
+        out = out.replace("{" + name + "}", value)
+    return out
+
+
+def render_list_page(nonce, session_label, command):
+    # The contract's id pattern is plain JSON-quoted text, valid as a JS string.
+    js = LIST_JS.replace("__POLL_JS__", POLL_JS).replace("__ID_PATTERN__", json.dumps(CONTRACT.id_re.pattern))
+    return _fill(
+        LIST_HTML,
+        nonce=nonce,
+        session=html.escape(session_label),
+        command=html.escape(command),
+        css=BASE_CSS + LIST_CSS,
+        js=js,
+    )
+
+
+def render_shell_page(nonce, session_label, command, pk, view_id, title, known):
+    return _fill(
+        SHELL_HTML,
+        nonce=nonce,
+        session=html.escape(session_label),
+        command=html.escape(command),
+        view_id=html.escape(view_id),
+        known="1" if known else "0",
+        title=html.escape(title),
+        src=html.escape(f"/{pk}/raw/{view_id}/index.html"),
+        css=BASE_CSS + SHELL_CSS,
+        js=SHELL_JS.replace("__POLL_JS__", POLL_JS),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Proxy server
+# ---------------------------------------------------------------------------
+
+
+class ProxyHandler(BaseHTTPRequestHandler):
+    server_version = "enclave-shared-views"
+    sys_version = ""
+    timeout = CLIENT_TIMEOUT
+    # The kind of error page a request gets; view and library files answer
+    # errors with a page that may show inside the view iframe.
+    error_kind = "plain"
+
+    # Request lines carry the path key; the terminal is no place for them.
+    def log_message(self, format, *args):  # noqa: A002 (BaseHTTPRequestHandler API)
+        pass
+
+    def version_string(self):
+        return self.server_version
+
+    def do_GET(self):
+        try:
+            self._dispatch()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    do_HEAD = do_GET
+
+    def _method_not_allowed(self):
+        parts = self._parts()
+        if parts is not None and self._keyed_parts(parts) is not None:
+            self._fail(405, "method not allowed", (("Allow", "GET, HEAD"),))
+
+    # Methods BaseHTTPRequestHandler does not find a do_ for get its 501.
+    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_TRACE = do_CONNECT = _method_not_allowed
+
+    # -- responses ---------------------------------------------------------
+
+    def _send(self, kind, status, body, ctype, extra=(), nonce=None):
+        csp, headers = KINDS[kind]
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Security-Policy", csp.format(nonce=nonce) if nonce else csp)
+        for name, value in COMMON_HEADERS + headers + tuple(extra):
+            self.send_header(name, value)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if getattr(self, "command", None) != "HEAD":
+            self.wfile.write(body)
+
+    def _fail(self, status, text, extra=()):
+        if self.error_kind == "view_error":
+            page = _fill(VIEW_ERROR_HTML, text=html.escape(text))
+            self._send("view_error", status, page.encode("utf-8"), HTML, extra)
+        else:
+            self._send("plain", status, (text + "\n").encode(), TEXT, extra)
+
+    def _redirect(self, status, location):
+        self._send("plain", status, b"", TEXT, (("Location", location),))
+
+    def send_error(self, code, message=None, explain=None):
+        # Malformed request lines and the like: same headers as every other
+        # answer, no HTML error page echoing request data.
+        self.close_connection = True
+        self._send("plain", code, b"bad request\n", TEXT)
+
+    def _page(self, render, *args):
+        nonce = secrets.token_urlsafe(18)
+        page = render(nonce, self.server.session_label, self.server.command_hint, *args)
+        self._send("page", 200, page.encode("utf-8"), HTML, nonce=nonce)
+
+    # -- checks ------------------------------------------------------------
+
+    def _host_ok(self):
+        values = self.headers.get_all("Host") or []
+        if len(values) != 1:
+            return False
+        port = self.server.server_address[1]
+        return values[0].strip().lower() in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+    def _parts(self):
+        """Path segments, or None after answering a bad Host header."""
+        self.close_connection = True
+        if not self._host_ok():
+            self._fail(400, "bad host")
+            return None
+        path = self.path.split("?", 1)[0]
+        return path.split("/")[1:] if PATH_CHARS_RE.fullmatch(path) else []
+
+    def _keyed_parts(self, parts):
+        """Segments after the path key, or None after answering."""
+        if not parts or not hmac.compare_digest(parts[0].encode(), self.server.path_key.encode()):
+            self._fail(404, "not found")
+            return None
+        return parts[1:]
+
+    # -- routing -----------------------------------------------------------
+
+    # First segment after the path key: handler and the kind of its errors.
+    ROUTES = {
+        "": ("_list", "plain"),
+        "api": ("_api_views", "plain"),
+        "v": ("_shell", "plain"),
+        "raw": ("_raw", "view_error"),
+        "lib": ("_lib", "view_error"),
+    }
+
+    def _dispatch(self):
+        parts = self._parts()
+        if parts is None:
+            return
+        if len(parts) == 2 and parts[0] == "launch":
+            self._launch(parts[1])
+            return
+        rest = self._keyed_parts(parts)
+        if rest is None:
+            return
+        if not rest:
+            # /<pk> without the slash: relative links need the directory form.
+            self._redirect(308, f"/{self.server.path_key}/")
+            return
+        route = self.ROUTES.get(rest[0])
+        if route is None:
+            self._fail(404, "not found")
+            return
+        handler, self.error_kind = route
+        getattr(self, handler)(rest[1:])
+
+    def _launch(self, token):
+        if not self.server.redeem_launch_token(token):
+            self._fail(404, f"This link has expired. Run {self.server.command_hint} again.")
+            return
+        self._redirect(303, f"/{self.server.path_key}/")
+
+    def _list(self, args):
+        if args:
+            self._fail(404, "not found")
+            return
+        self._page(render_list_page)
+
+    def _api_views(self, args):
+        if args != ["views"]:
+            self._fail(404, "not found")
+            return
+        try:
+            views = validate_views(self.server.upstream.get("/api/views", MAX_LIST_BODY))
+        except (UpstreamError, UpstreamNotFound):
+            self._fail(502, "session unavailable")
+            return
+        body = json.dumps(views, ensure_ascii=True, separators=(",", ":")).encode()
+        self._send("plain", 200, body, "application/json; charset=utf-8")
+
+    def _shell(self, args):
+        if len(args) != 1 or not CONTRACT.id_ok(args[0]):
+            self._fail(404, "not found")
+            return
+        view_id = args[0]
+        title = view_id
+        known = False
+        try:
+            views = validate_views(self.server.upstream.get("/api/views", MAX_LIST_BODY))
+            for view in views["views"]:
+                if view["id"] == view_id:
+                    title = view["title"]
+                    known = True
+                    break
+        except (UpstreamError, UpstreamNotFound):
+            pass  # The page polls and shows the disconnected state itself.
+        self._page(render_shell_page, self.server.path_key, view_id, title, known)
+
+    def _raw(self, args):
+        if not args or not CONTRACT.id_ok(args[0]):
+            self._fail(404, "Not found.")
+            return
+        # The proxy owns the index default, so upstream always gets an
+        # explicit file name.
+        segments = ["index.html"] if args[1:] == [""] else args[1:]
+        self._file(f"/views/{args[0]}/", segments)
+
+    def _lib(self, args):
+        self._file("/lib/", args, self.server.lib_cache)
+
+    def _file(self, prefix, segments, cache=None):
+        if not CONTRACT.segments_ok(segments):
+            self._fail(404, "Not found.")
+            return
+        ext = extension(segments[-1])
+        content_type = CONTENT_TYPES.get(ext)
+        if content_type is None:
+            self._fail(415, "This file type is not served.")
+            return
+        dest = (self.headers.get("Sec-Fetch-Dest") or "").strip().lower()
+        if not fetch_dest_allowed(ext, dest):
+            self._fail(403, "Open views from the shared-views list.")
+            return
+        path = prefix + "/".join(segments)
+        body = cache.get(path) if cache is not None else None
+        if body is None:
+            try:
+                body = self.server.upstream.get(path)
+            except UpstreamNotFound:
+                self._fail(404, "Not found. The agent may have removed or not yet written this file.")
+                return
+            except UpstreamError:
+                self._fail(502, "The session did not deliver this file.")
+                return
+            if cache is not None:
+                cache.put(path, body)
+        self._send("file", 200, body, content_type)
+
+
+class ProxyServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def __init__(self, upstream, session_label, command_hint):
+        self.upstream = upstream
+        self.session_label = session_label
+        self.command_hint = command_hint
+        self.path_key = secrets.token_urlsafe(24)
+        self.lib_cache = LibCache()
+        self.launched = threading.Event()
+        self._launch_tokens = {}
+        self._launch_lock = threading.Lock()
+        super().__init__(("127.0.0.1", 0), ProxyHandler)
+
+    @property
+    def port(self):
+        return self.server_address[1]
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}/{self.path_key}/"
+
+    def issue_launch_url(self):
+        """A URL that redirects to the list once, within LAUNCH_TTL seconds."""
+        token = secrets.token_urlsafe(24)
+        with self._launch_lock:
+            self._launch_tokens[token] = time.monotonic() + LAUNCH_TTL
+        return f"http://127.0.0.1:{self.port}/launch/{token}"
+
+    def redeem_launch_token(self, token):
+        now = time.monotonic()
+        valid = False
+        with self._launch_lock:
+            for known, expiry in list(self._launch_tokens.items()):
+                if hmac.compare_digest(known.encode(), token.encode()):
+                    del self._launch_tokens[known]
+                    valid = expiry > now
+                elif expiry <= now:
+                    del self._launch_tokens[known]
+        if valid:
+            self.launched.set()
+        return valid
+
+
+class Monitor(threading.Thread):
+    """Stops the server once the session is gone.
+
+    Gone means upstream failing for LIVENESS_GRACE seconds in a row, or, asked
+    only while it fails, the container missing from `enclave ps`
+    (session_check returns False). Requests the pages make count as probes,
+    so upstream is only probed when nothing succeeded for a probe interval.
+    """
+
+    def __init__(self, server, upstream, session_check):
+        super().__init__(daemon=True)
+        self.server = server
+        self.upstream = upstream
+        self.session_check = session_check
+        self.reason = None
+        self._halt = threading.Event()
+
+    def stop(self):
+        self._halt.set()
+
+    def run(self):
+        while not self._halt.wait(LIVENESS_PROBE_INTERVAL):
+            if time.monotonic() - self.upstream.last_ok < LIVENESS_PROBE_INTERVAL or self.upstream.alive():
+                continue
+            if time.monotonic() - self.upstream.last_ok >= LIVENESS_GRACE:
+                self.reason = f"the session has not answered for {int(LIVENESS_GRACE)}s"
+                break
+            if self.session_check() is False:
+                self.reason = "the session has ended"
+                break
+        if self.reason:
+            self.server.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Browser
+# ---------------------------------------------------------------------------
+
+CHROMIUM_NAMES = (
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+)
+MACOS_BUNDLES = (
+    "Google Chrome.app/Contents/MacOS/Google Chrome",
+    "Chromium.app/Contents/MacOS/Chromium",
+    "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+)
+
+# Seeded into the fresh profile. The WebRTC policy duplicates the command-line
+# flag (either alone kept STUN off the network in Chrome; both survive a
+# browser that ignores one of them), and network prediction off stops
+# preconnects and prefetches before they reach the proxy.
+BROWSER_PREFERENCES = {
+    "webrtc": {"ip_handling_policy": "disable_non_proxied_udp"},
+    "net": {"network_prediction_options": 2},
+    "browser": {"check_default_browser": False},
+}
+
+# Quiet: no first-run UI, no sync, no background services. None of them is
+# load-bearing (the refusing proxy stops all their traffic anyway), they only
+# spare the user prompts and the browser pointless retries.
+BROWSER_QUIET_FLAGS = (
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-component-update",
+    "--disable-default-apps",
+    "--disable-extensions",
+    "--disable-domain-reliability",
+    "--disable-client-side-phishing-detection",
+    "--disable-breakpad",
+    "--no-pings",
+    "--password-store=basic",
+    "--use-mock-keychain",
+    "--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication",
+)
+
+UNISOLATED_WARNING = """\
+WARNING: no Chrome, Chromium or Edge found, so the views open in your normal browser.
+There a view can send data past its sandbox, through WebRTC (STUN/TURN), <link rel=prerender>
+and DNS/TCP preconnects, to anywhere the browser can reach.
+Open only views you trust, or install a Chromium-family browser
+(or point SHARED_VIEWS_CHROME at one) and run the command again."""
+
+
+def find_chromium(environ=None, platform=None, which=shutil.which):
+    """Path of a Chromium-family browser, or None.
+
+    $SHARED_VIEWS_CHROME wins and must be valid: silently falling back to an
+    unisolated browser would defeat its purpose.
+    """
+    environ = os.environ if environ is None else environ
+    platform = sys.platform if platform is None else platform
+    override = environ.get("SHARED_VIEWS_CHROME", "").strip()
+    if override:
+        path = which(override)
+        if not path:
+            raise Fatal(f"SHARED_VIEWS_CHROME={printable(override)!r} is not an executable")
+        return path
+    for name in CHROMIUM_NAMES:
+        path = which(name)
+        if path:
+            return path
+    if platform == "darwin":
+        for root in ("/Applications", os.path.expanduser("~/Applications")):
+            for bundle in MACOS_BUNDLES:
+                path = which(os.path.join(root, bundle))
+                if path:
+                    return path
+    return None
+
+
+def is_snap(binary):
+    """Whether the browser runs as a snap (directly or through Ubuntu's wrapper script)."""
+    real = os.path.realpath(binary)
+    if binary.startswith("/snap/") or real.startswith("/snap/") or os.path.basename(real) == "snap":
+        return True
+    try:
+        with open(real, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return False
+    return head.startswith(b"#!") and b"/snap/" in head
+
+
+def make_profile_dir(binary):
+    """A fresh, private browser profile with BROWSER_PREFERENCES seeded."""
+    base = None
+    if is_snap(binary):
+        # A snap gets its own /tmp and cannot see ours; its common directory
+        # is the one place both sides see under the same path.
+        base = os.path.join(os.path.expanduser("~"), "snap", "chromium", "common")
+        os.makedirs(base, mode=0o700, exist_ok=True)
+    path = tempfile.mkdtemp(prefix="enclave-shared-views-", dir=base)
+    default = os.path.join(path, "Default")
+    os.mkdir(default, 0o700)
+    with open(os.path.join(default, "Preferences"), "w", encoding="utf-8") as f:
+        json.dump(BROWSER_PREFERENCES, f)
+    return path
+
+
+def browser_argv(binary, profile, url, proxy_port, closed_port):
+    """Command line for the isolated browser.
+
+    Every request goes to an HTTP proxy on closed_port, which refuses
+    connections, except requests to the shared-views proxy itself.
+    <-loopback> drops the implicit bypass for localhost and 127.0.0.0/8, so
+    other local services are unreachable too. WebRTC may not use UDP outside
+    the (refusing) proxy, which stops STUN and TURN.
+    """
+    return [
+        binary,
+        f"--user-data-dir={profile}",
+        f"--proxy-server=http://127.0.0.1:{closed_port}",
+        f"--proxy-bypass-list=<-loopback>;127.0.0.1:{proxy_port}",
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        *BROWSER_QUIET_FLAGS,
+        f"--app={url}",
+    ]
+
+
+def closed_port():
+    """A loopback TCP socket bound but not listening: connections to it are refused.
+
+    Holding it reserves the port, so no other local process can start
+    listening there while the browser uses it as its proxy. Pointing the
+    browser at the shared-views proxy instead would also work, but would feed
+    all denied traffic into the HTTP parser and rely on it refusing every
+    absolute-form and CONNECT request; a refused TCP connection fails earlier.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    return sock
+
+
+class IsolatedBrowser:
+    """A dedicated browser process owned by this command.
+
+    When its window closes, the server stops; when the command stops, the
+    browser's process group is terminated and the profile removed.
+    """
+
+    def __init__(self, binary, server):
+        self.binary = binary
+        self.server = server
+        self.proc = None
+        self.profile = None
+        self.exited_before_launch = False
+        self.failure = ""
+        self._blocker = None
+        self._log = None
+        self._closing = False
+
+    def start(self):
+        try:
+            self.profile = make_profile_dir(self.binary)
+            self._blocker = closed_port()
+            self._log = tempfile.TemporaryFile()
+            argv = browser_argv(
+                self.binary,
+                self.profile,
+                self.server.issue_launch_url(),
+                self.server.port,
+                self._blocker.getsockname()[1],
+            )
+            self.proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=self._log,
+                stderr=self._log,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            self.close()
+            raise Fatal(f"cannot start {printable(self.binary)}: {exc}") from None
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def _watch(self):
+        self.proc.wait()
+        if self._closing:
+            return
+        if not self.server.launched.is_set():
+            self.exited_before_launch = True
+            self.failure = self._output_tail()
+        self.server.shutdown()
+
+    def _output_tail(self):
+        try:
+            self._log.seek(0, os.SEEK_END)
+            self._log.seek(max(0, self._log.tell() - 600))
+            return printable(self._log.read().replace(b"\n", b" ").strip())
+        except (OSError, ValueError):
+            return ""
+
+    def close(self):
+        self._closing = True
+        if self.proc is not None:
+            # The whole group: renderers and helpers can outlive the main
+            # process for a moment and keep writing to the profile.
+            for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+                try:
+                    os.killpg(self.proc.pid, sig)
+                except (ProcessLookupError, PermissionError):
+                    break
+                try:
+                    self.proc.wait(wait)
+                except subprocess.TimeoutExpired:
+                    continue
+                time.sleep(0.2)
+        if self._blocker is not None:
+            self._blocker.close()
+        if self._log is not None:
+            self._log.close()
+        if self.profile is not None:
+            for _ in range(5):
+                shutil.rmtree(self.profile, ignore_errors=True)
+                if not os.path.exists(self.profile):
+                    break
+                time.sleep(0.2)
+            else:
+                info(f"could not remove the browser profile {self.profile}")
+
+
+def open_default_browser(url):
+    # In a thread: webbrowser waits for console browsers to exit, and the page
+    # they load needs the proxy serving.
+    threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+
+
+def warn_unisolated():
+    for line in UNISOLATED_WARNING.splitlines():
+        info(line)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+USAGE = """\
+Usage: enclave shared-views [--no-open] [container-or-session-name]
+
+Open the views the agent shared in a session started with the shared-views
+feature (enclave --features +shared-views) in a browser window.
+
+The argument is a container name from `enclave ps` or a session name passed to
+--name. Without it, the current project's only container with shared views is
+used. If several are running, their names are listed and one must be passed.
+
+The command serves a local proxy on 127.0.0.1 and opens it in a dedicated
+Chrome, Chromium or Edge window with a fresh profile that can reach nothing
+but that proxy. It stays in the foreground until the window is closed, Ctrl-C,
+or the session ends. Set SHARED_VIEWS_CHROME to pick the browser binary.
+Without a Chromium-family browser it warns and falls back to the normal
+browser ($BROWSER, else xdg-open or open), where views are less contained.
+
+Options:
+  --no-open   print the URL instead of opening a browser
+  -h, --help  show this help
+"""
+
+
+class ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Fatal(f"{message} (try --help)")
+
+
+def parse_args(argv):
+    parser = ArgumentParser(prog=PROG, add_help=False, allow_abbrev=False)
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("--no-open", action="store_true")
+    parser.add_argument("name", nargs="?")
+    args, extra = parser.parse_known_args(argv)
+    # argparse takes "-1" for a name; no name starts with a dash.
+    for arg in extra + [args.name or ""]:
+        if arg.startswith("-"):
+            raise Fatal(f"unknown flag {printable(arg)} (try --help)")
+    if extra:
+        raise Fatal("expected at most one container or session name")
+    return args
+
+
+def _stop_on_signal(signum, frame):
+    raise KeyboardInterrupt
+
+
+def main(argv=None):
+    try:
+        args = parse_args(sys.argv[1:] if argv is None else argv)
+    except Fatal as exc:
+        info(str(exc))
+        return 1
+    if args.help:
+        sys.stdout.write(USAGE)
+        return 0
+
+    enclave_bin = os.environ.get("ENCLAVE_BIN") or "enclave"
+    try:
+        browser_binary = None if args.no_open else find_chromium()
+        binding, upstream = resolve_session(args.name, enclave_bin)
+        label = binding.label()
+        server = ProxyServer(upstream, label, f"{os.path.basename(enclave_bin)} shared-views")
+    except Fatal as exc:
+        info(str(exc))
+        return 1
+
+    monitor = Monitor(server, upstream, lambda: session_present(enclave_bin, binding.name))
+    browser = None
+    status = 0
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _stop_on_signal)
+    try:
+        monitor.start()
+        if args.no_open:
+            print(server.url, flush=True)
+            info(f"serving the shared views of {label} (Ctrl-C to stop)")
+        elif browser_binary:
+            browser = IsolatedBrowser(browser_binary, server)
+            browser.start()
+            info(f"opened the shared views of {label} in an isolated browser window "
+                 "(close it or press Ctrl-C to stop)")
+        else:
+            warn_unisolated()
+            open_default_browser(server.issue_launch_url())
+            info(f"serving the shared views of {label} (Ctrl-C to stop)")
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    except Fatal as exc:
+        info(str(exc))
+        status = 1
+    finally:
+        monitor.stop()
+        if browser is not None:
+            browser.close()
+        server.server_close()
+    if browser is not None and browser.exited_before_launch:
+        info(
+            f"{printable(browser_binary)} exited before it opened the view list"
+            + (f": {browser.failure}" if browser.failure else "")
+            + ". Set SHARED_VIEWS_CHROME to another Chrome, Chromium or Edge, or use --no-open."
+        )
+        status = 1
+    elif monitor.reason:
+        info(f"{monitor.reason}, stopping")
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

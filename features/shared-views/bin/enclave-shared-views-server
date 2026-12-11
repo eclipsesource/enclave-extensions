@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 EclipseSource GmbH and others.
+#
+# This program and the accompanying materials are made available under the
+# terms of the MIT License, which is available in the project root.
+#
+# SPDX-License-Identifier: MIT
+
+"""In-container server for the shared-views feature.
+
+Serves the views the agent added with `enclave-views` to the host command
+`enclave shared-views`, which proxies them into an isolated browser window:
+
+  GET /api/views          list of views (metadata only)
+  GET /views/<id>/<path>  a file of a view
+  GET /lib/<path>         vendored JS/CSS libraries (mermaid, diff2html)
+
+It listens on all interfaces because the published host port reaches the
+container through its bridge address, which makes it reachable from the host
+loopback and from the session's own network. Every request therefore needs
+`Authorization: Bearer <key>`. The key is read or created once at start, in
+the file the contract's keyPath names, where the host command reads it via
+the container engine.
+
+The server does no sandboxing of its own: view content is agent-controlled
+and the host proxy owns the CSP, the iframe sandbox and the content types.
+This side only keeps requests inside the view and lib directories.
+
+`--print-state-dir` prints the state directory and exits; the supervisor uses
+it so the location is derived in one place.
+
+Environment overrides, for tests only:
+  ENCLAVE_SHARED_VIEWS_CONTRACT  contract.json to read
+  ENCLAVE_SHARED_VIEWS_DIR       state dir instead of the keyPath's directory
+  ENCLAVE_SHARED_VIEWS_PORT      listen port instead of containerPort
+  ENCLAVE_SHARED_VIEWS_BIND      listen address instead of 0.0.0.0
+  ENCLAVE_SHARED_VIEWS_LIB_DIR   vendored libraries
+"""
+
+import os
+import sys
+
+# The module directory is root-owned when installed and the feature source
+# when tested; neither should get a bytecode cache.
+sys.dont_write_bytecode = True
+_bin_dir = os.path.dirname(os.path.realpath(__file__))
+for _dir in (os.path.join(os.path.dirname(_bin_dir), "lib"), "/usr/local/lib/enclave-shared-views"):
+    if os.path.isfile(os.path.join(_dir, "shared_views_common.py")):
+        sys.path.insert(0, _dir)
+        break
+
+import hmac  # noqa: E402
+import json  # noqa: E402
+import logging  # noqa: E402
+import logging.handlers  # noqa: E402
+import secrets  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import urllib.parse  # noqa: E402
+from http import HTTPStatus  # noqa: E402
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
+
+import shared_views_common as common  # noqa: E402
+
+try:
+    CONTRACT = common.load_contract()
+except common.ContractError as e:
+    sys.exit("enclave-shared-views-server: %s" % e)
+PATHS = common.Paths(CONTRACT)
+PORT = common.server_port(CONTRACT)
+BIND = os.environ.get("ENCLAVE_SHARED_VIEWS_BIND") or "0.0.0.0"
+LIB_DIR = os.environ.get("ENCLAVE_SHARED_VIEWS_LIB_DIR") or "/usr/local/share/enclave-shared-views/lib"
+LOG_FILE = os.path.join(PATHS.log_dir, "server.log")
+UNAUTHORIZED = "unauthorized: open shared views with `enclave shared-views` on the host"
+
+log = logging.getLogger("enclave-shared-views-server")
+
+
+def setup_logging():
+    """Log to server.log, rotated to server.log.1 past 1 MiB.
+
+    The entrypoint discards a background startup command's output, so the log
+    file is the only place diagnostics survive.
+    """
+    try:
+        handler = logging.handlers.RotatingFileHandler(
+            LOG_FILE, maxBytes=1024 * 1024, backupCount=1, encoding="utf-8"
+        )
+    except OSError:
+        handler = logging.StreamHandler()
+    formatter = logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%dT%H:%M:%SZ")
+    formatter.converter = time.gmtime
+    handler.setFormatter(formatter)
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+
+
+def load_or_create_key():
+    """Return the session key, writing a new key file if it is absent or malformed.
+
+    Called once at start; the server then uses the key it returned. A valid
+    key file is kept, so when the supervisor restarts the server, a host
+    command that already read the key keeps working.
+    """
+    key_file = PATHS.key_file
+    key = common.read_key(CONTRACT, PATHS)
+    if key is not None:
+        # The host command relies on a 0600 key file; one left with looser
+        # permissions is tightened rather than replaced.
+        os.chmod(key_file, 0o600)
+        return key
+    if os.path.lexists(key_file):
+        log.warning("key file is unreadable or malformed; replacing it")
+    key = secrets.token_hex(16)
+    # Written to a fresh 0600 temp file (mkstemp) and renamed, so the host
+    # never reads a partial key or one with looser permissions.
+    fd, tmp = tempfile.mkstemp(prefix=".key-", dir=os.path.dirname(key_file))
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(key)
+        os.replace(tmp, key_file)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return key
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    # A stalled client must not pin a handler thread forever.
+    timeout = 30
+
+    def version_string(self):
+        return "enclave-shared-views"
+
+    def log_message(self, fmt, *args):
+        log.info("%s %s", self.client_address[0], fmt % args)
+
+    def log_request(self, code="-", size="-"):
+        # The host command polls the list; logging each successful poll would
+        # soon rotate everything else out of the log.
+        if code == HTTPStatus.OK and urllib.parse.urlsplit(self.path).path == "/api/views":
+            return
+        super().log_request(code, size)
+
+    def send_head(self, status, length, content_type, extra_headers=()):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in extra_headers:
+            self.send_header(name, value)
+        self.end_headers()
+
+    def send_body(self, status, body, content_type, extra_headers=()):
+        self.send_head(status, len(body), content_type, extra_headers)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_plain(self, status, text, extra_headers=()):
+        body = (text + "\n").encode("utf-8")
+        self.send_body(status, body, "text/plain; charset=utf-8", extra_headers)
+
+    def authorized(self):
+        scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() != "bearer":
+            return False
+        # Constant-time compare on bytes; non-ASCII input just fails.
+        return hmac.compare_digest(
+            token.strip().encode("utf-8", "replace"), self.server.key.encode("ascii")
+        )
+
+    def do_GET(self):
+        try:
+            self.route()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            log.exception("internal error")
+            try:
+                self.send_plain(HTTPStatus.INTERNAL_SERVER_ERROR, "internal error")
+            except OSError:
+                pass
+
+    do_HEAD = do_GET
+
+    def method_not_allowed(self):
+        self.send_plain(
+            HTTPStatus.METHOD_NOT_ALLOWED,
+            "only GET and HEAD are supported",
+            [("Allow", "GET, HEAD")],
+        )
+        self.close_connection = True
+
+    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = method_not_allowed
+
+    def route(self):
+        if not self.authorized():
+            self.send_plain(
+                HTTPStatus.UNAUTHORIZED,
+                UNAUTHORIZED,
+                [("WWW-Authenticate", 'Bearer realm="enclave-shared-views"')],
+            )
+            return
+        raw_path = urllib.parse.urlsplit(self.path).path
+        # Decode per segment: an encoded slash (%2F) or NUL then fails the
+        # segment rule instead of changing the path structure.
+        try:
+            parts = [urllib.parse.unquote(p, errors="strict") for p in raw_path.split("/")]
+        except UnicodeDecodeError:
+            parts = []
+        if parts[:1] != [""]:
+            self.send_plain(HTTPStatus.NOT_FOUND, "not found")
+            return
+        parts = parts[1:]
+
+        if parts == ["api", "views"]:
+            views = common.list_views(CONTRACT, PATHS.views_dir)
+            body = json.dumps({"views": views}).encode("utf-8")
+            self.send_body(HTTPStatus.OK, body, "application/json")
+            return
+
+        if len(parts) >= 2 and parts[0] == "views" and CONTRACT.id_ok(parts[1]):
+            self.serve_file(os.path.join(PATHS.views_dir, parts[1]), parts[2:])
+            return
+
+        if len(parts) >= 2 and parts[0] == "lib":
+            self.serve_file(LIB_DIR, parts[1:])
+            return
+
+        self.send_plain(HTTPStatus.NOT_FOUND, "not found")
+
+    def serve_file(self, base, segments):
+        path = common.resolve(CONTRACT, base, segments)
+        if path is None:
+            self.send_plain(HTTPStatus.NOT_FOUND, "not found")
+            return
+        try:
+            f = open(path, "rb")
+        except OSError:
+            self.send_plain(HTTPStatus.NOT_FOUND, "not found")
+            return
+        with f:
+            size = os.fstat(f.fileno()).st_size
+            # The host proxy refuses larger bodies, so sending them would only
+            # waste time.
+            if size > CONTRACT.max_file_bytes:
+                self.send_plain(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "file too large")
+                return
+            # The host proxy drops this header and sets the type from its own
+            # extension list, so the server does not guess.
+            self.send_head(HTTPStatus.OK, size, "application/octet-stream")
+            if self.command == "HEAD":
+                return
+            # count bounds the body to the announced length even if the file
+            # grows meanwhile; if it shrank, the connection must not be reused.
+            if self.connection.sendfile(f, 0, size) < size:
+                self.close_connection = True
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main(argv):
+    if argv == ["--print-state-dir"]:
+        print(PATHS.state_dir)
+        return 0
+    if argv:
+        sys.stderr.write("usage: enclave-shared-views-server [--print-state-dir]\n")
+        return 2
+    os.umask(0o077)
+    os.makedirs(PATHS.views_dir, mode=0o700, exist_ok=True)
+    os.makedirs(PATHS.log_dir, mode=0o700, exist_ok=True)
+    setup_logging()
+    # Key first: once the port accepts connections, the key file is in place.
+    key = load_or_create_key()
+    httpd = Server((BIND, PORT), Handler)
+    httpd.key = key
+    log.info("listening on %s:%d (state %s, libs %s)", BIND, PORT, PATHS.state_dir, LIB_DIR)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
